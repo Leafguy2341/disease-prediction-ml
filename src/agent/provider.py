@@ -16,11 +16,14 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 PROVIDER_ENDPOINTS = {"gemini": "https://generativelanguage.googleapis.com/v1beta/interactions",
                       "groq": "https://api.groq.com/openai/v1/chat/completions",
-                      "openrouter": "https://openrouter.ai/api/v1/chat/completions"}
-PROVIDER_KEYS = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
+                      "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+                      "openai": "https://api.openai.com/v1/chat/completions"}
+PROVIDER_KEYS = {"gemini": "GEMINI_API_KEY", "groq": "GROQ_API_KEY", "openrouter": "OPENROUTER_API_KEY",
+                 "openai": "OPENAI_API_KEY"}
 PROVIDER_LIVE_FLAGS = {"gemini": "DISEASE_GEMINI_LIVE", "groq": "DISEASE_GROQ_LIVE",
-                       "openrouter": "DISEASE_OPENROUTER_LIVE"}
+                       "openrouter": "DISEASE_OPENROUTER_LIVE", "openai": "DISEASE_OPENAI_LIVE"}
 GROQ_SCHEMA_MODELS = {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+OPENAI_MODELS = {"gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"}
 OPENROUTER_FREE_MODEL = "google/gemma-4-26b-a4b-it:free"
 OPENROUTER_NEMOTRON_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 OPENROUTER_MODEL_MODES = {OPENROUTER_FREE_MODEL: "json_object", OPENROUTER_NEMOTRON_MODEL: "json_schema"}
@@ -58,13 +61,15 @@ class ProviderSettings:
         valid_model = (isinstance(self.model, str) and (
             self.provider == "gemini" and re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,80}", self.model)
             or self.provider == "groq" and self.model in GROQ_SCHEMA_MODELS
-            or self.provider == "openrouter" and self.model in OPENROUTER_MODEL_MODES))
+            or self.provider == "openrouter" and self.model in OPENROUTER_MODEL_MODES
+            or self.provider == "openai" and (self.model in OPENAI_MODELS or self.model.startswith("gpt-"))))
         if (self.provider not in PROVIDER_ENDPOINTS or not valid_model
                 or self.api_key_env != PROVIDER_KEYS.get(self.provider)
                 or type(self.live_enabled) is not bool or self.schema_mode not in {"schema", "json_only", "json_object", "json_schema"}
                 or self.provider == "groq" and self.schema_mode != "schema"
                 or self.provider == "openrouter" and self.schema_mode != OPENROUTER_MODEL_MODES.get(self.model)
                 or self.provider == "gemini" and self.schema_mode in {"json_object", "json_schema"}
+                or self.provider == "openai" and self.schema_mode not in {"schema", "json_schema", "json_object"}
                 or not 0 < self.timeout_seconds <= 60 or type(self.max_retries) is not int
                 or not 0 <= self.max_retries <= 2 or not 0 <= self.retry_base_seconds <= 2
                 or type(self.max_output_tokens) is not int or not 256 <= self.max_output_tokens <= 16384):
@@ -320,7 +325,26 @@ def _post_groq(body: dict, key: str, timeout: float) -> dict:
 
 
 def provider_transport(settings):
-    return {"gemini": _post, "groq": _post_groq, "openrouter": _post_openrouter}[settings.provider]
+    return {"gemini": _post, "groq": _post_groq, "openrouter": _post_openrouter,
+            "openai": _post_openai}[settings.provider]
+
+
+def _post_openai(body: dict, key: str, timeout: float) -> dict:
+    """Bounded fixed-endpoint OpenAI Chat Completions request."""
+    payload = json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(payload) > 64000:
+        raise ProviderError("local_request_size_limit")
+    request = Request(PROVIDER_ENDPOINTS["openai"], data=payload,
+                      headers={"Content-Type": "application/json", "Authorization": "Bearer " + key}, method="POST")
+    with build_opener(_NoRedirect()).open(request, timeout=timeout) as response:
+        raw = response.read(1024 * 1024 + 1)
+        status = getattr(response, "status", None)
+    if len(raw) > 1024 * 1024:
+        raise ProviderError("response_too_large")
+    result = strict_json(raw.decode("utf-8"))
+    if type(status) is int:
+        result["_http_status"] = status
+    return result
 
 
 def _post_openrouter(body: dict, key: str, timeout: float) -> dict:
@@ -553,6 +577,39 @@ class OpenRouterProvider(GroqProvider):
         return super()._response_data(response, codes)
 
 
+class OpenAIProvider(GroqProvider):
+    """OpenAI Chat Completions; supports strict JSON Schema and json_object mode."""
+    provider_name = "openai"
+
+    def __init__(self, settings, *, transport=None, **kwargs):
+        super().__init__(settings, transport=transport or _post_openai, **kwargs)
+
+    def _request_body(self, *, system, wire_payload, payload, schema, task):
+        cfg = self.settings
+        wire = _serving_schema(schema, task=task)
+        if cfg.schema_mode in {"schema", "json_schema"}:
+            fmt = {"type": "json_schema", "json_schema": {
+                "name": "symptom_extraction" if task == "extraction" else "intent_result",
+                "strict": True, "schema": wire}}
+            return {"model": cfg.model, "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": json.dumps(wire_payload, ensure_ascii=False, allow_nan=False)}],
+                    "response_format": fmt, "max_tokens": cfg.max_output_tokens,
+                    "stream": False}
+        user = json.dumps({**wire_payload, "output_contract": wire}, ensure_ascii=False, allow_nan=False)
+        return {"model": cfg.model, "messages": [
+                    {"role": "system", "content": system + "\nReturn exactly one JSON object matching output_contract. "
+                                                          "No Markdown fences, extra fields, disease labels or scores."},
+                    {"role": "user", "content": user}],
+                "response_format": {"type": "json_object"}, "max_tokens": cfg.max_output_tokens,
+                "stream": False}
+
+    def _http_error_code(self, status):
+        return {401: "provider_authentication_failed", 429: "provider_rate_limited",
+                500: "provider_internal_error", 503: "provider_service_unavailable"}.get(status, super()._http_error_code(status))
+
+
 def create_provider(settings, **kwargs):
     """Select exactly one adapter from trusted configuration, never from message text."""
-    return {"gemini": GeminiProvider, "groq": GroqProvider, "openrouter": OpenRouterProvider}[settings.provider](settings, **kwargs)
+    return {"gemini": GeminiProvider, "groq": GroqProvider, "openrouter": OpenRouterProvider,
+            "openai": OpenAIProvider}[settings.provider](settings, **kwargs)
