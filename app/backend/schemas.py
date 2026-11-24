@@ -97,6 +97,8 @@ class ChatRequest(BaseModel):
     mode: Literal['offline', 'llm'] | None = None
     batch_id: Annotated[str, Field(pattern=r'^[0-9a-f]{32}$')] | None = None
     action: Literal['message','more','preview'] = 'message'
+    llm_model: str | None = None
+    llm_provider: str | None = None
 
     @field_validator("message")
     @classmethod

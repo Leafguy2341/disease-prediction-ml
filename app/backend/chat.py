@@ -137,9 +137,7 @@ class ChatRuntime:
                        if engine_type is OfflineConversation else engine_type(service.catalog, provider, policy or Policy()))
 
     @classmethod
-    def open(cls, service, *, presenter=None):
-        # Preserve an explicitly selected legacy LLM; otherwise default to offline.
-        mode = os.environ.get("DISEASE_CHAT_MODE", "llm" if os.environ.get("DISEASE_LLM_PROVIDER") else "offline")
+    def open(cls, service, *, presenter=None, mode="offline"):
         if mode == "offline":
             from src.agent.offline import OfflineExtractor, OfflinePolicy
             provider = OfflineExtractor(service.catalog, PROJECT_ROOT / "configs/synonyms.json")
@@ -148,7 +146,7 @@ class ChatRuntime:
             provider = production_provider()
             offline_policy = None
         else:
-            raise ValueError("invalid_chat_mode")
+            raise ValueError(f"invalid_chat_mode: {mode}")
         return cls(service, provider, Policy.from_file(PROJECT_ROOT / "configs/phase5b.json"), offline_policy=offline_policy, presenter=presenter)
 
     def status(self):
@@ -167,12 +165,8 @@ class ChatRuntime:
                         "status": "new_session", "reason": "user_reset", "message": "Đã bắt đầu cuộc trò chuyện mới. Bạn đang gặp triệu chứng gì?",
                         "predictions": None, "symptom_states": {}, "usage": reported_usage([])}
             from src.agent.offline import OfflineConversation
-            if action!='message' and not isinstance(self.engine,OfflineConversation):
-                return {'session_id':session_id,'turn_id':None,'subject_id':subject_id or 'self',
-                    'status':'out_of_scope','reason':'offline_control_only','message':'Thao tác này dành cho hội thoại offline.',
-                    'predictions':None,'symptom_states':{},'usage':reported_usage([])}
-            result = (self.engine.handle(message, session_id=session_id, subject_id=subject_id, batch_id=batch_id,action=action)
-                      if isinstance(self.engine, OfflineConversation) else
+            result = (self.engine.handle(message, session_id=session_id, subject_id=subject_id, batch_id=batch_id, action=action)
+                      if isinstance(self.engine, OfflineConversation) or hasattr(self.engine, 'handle') else
                       self.engine.handle(message, session_id=session_id, subject_id=subject_id))
             response = {"session_id": result.session_id, "turn_id": result.turn_id, "subject_id": result.subject_id,
                         "status": result.status, "reason": result.reason, "message": result.message,
@@ -181,31 +175,54 @@ class ChatRuntime:
             response['state_summary'] = {'matched_count': len(response['symptom_states']),
                                          'unmatched_count': len((result.sidecar or {}).get('unmapped', [])),
                                          'top3_display': []}
-            if isinstance(self.engine, OfflineConversation) and self.engine.offline_policy.dialogue_version == 2 and result.session_id:
+            if result.session_id:
                 session = self.engine.store.get(result.session_id)
-                batch = self.engine.batch_state(session)
-                response['pending_questions'] = batch['pending'] if result.status == 'clarification_required' else None
-                response['dialogue'] = {'version':2,'asked_questions':session.questions,
-                    'question_batches':batch['count'],'answered_questions':len(batch['answered']),
-                    'present_count':sum(s=='present' for s in response['symptom_states'].values()),
-                    'denied_count':sum(s=='denied' for s in response['symptom_states'].values()),
-                    'uncertain_count':sum(s=='uncertain' for s in response['symptom_states'].values()),
-                    'unmentioned_count':375-len(response['symptom_states']),
-                    'pending_unanswered_count':sum(i['state'] is None for i in (batch['pending'] or {}).get('items',[])),
-                    'question_round':batch['round'],'selector_reason':self.engine._state(session)['selector'],
-                    'user_requested_preview':result.reason=='offline_requested_preview',
-                    'policy_review_status':'provisional_pending_human_review'}
-                if not session.stopped:
-                    response['available_actions']=['more','add','preview']
+                if isinstance(self.engine, OfflineConversation) and self.engine.offline_policy.dialogue_version == 2:
+                    batch = self.engine.batch_state(session)
+                    response['pending_questions'] = batch['pending'] if result.status == 'clarification_required' else None
+                    response['dialogue'] = {'version':2,'asked_questions':session.questions,
+                        'question_batches':batch['count'],'answered_questions':len(batch['answered']),
+                        'present_count':sum(s=='present' for s in response['symptom_states'].values()),
+                        'denied_count':sum(s=='denied' for s in response['symptom_states'].values()),
+                        'uncertain_count':sum(s=='uncertain' for s in response['symptom_states'].values()),
+                        'unmentioned_count':375-len(response['symptom_states']),
+                        'pending_unanswered_count':sum(i['state'] is None for i in (batch['pending'] or {}).get('items',[])),
+                        'question_round':batch['round'],'selector_reason':self.engine._state(session)['selector'],
+                        'user_requested_preview':result.reason=='offline_requested_preview',
+                        'policy_review_status':'provisional_pending_human_review'}
+                    if not session.stopped:
+                        response['available_actions']=['more','add','preview']
+                else:
+                    batch = getattr(result, 'pending_questions', None) or getattr(session, 'pending_batch', None)
+                    if result.status == 'clarification_required' and batch:
+                        response['pending_questions'] = batch
+                    response['dialogue'] = {
+                        'version': 2,
+                        'asked_questions': session.questions,
+                        'question_batches': getattr(session, 'batch_count', 1),
+                        'answered_questions': len(getattr(session, 'answered', set())),
+                        'present_count': sum(s == 'present' for s in response['symptom_states'].values()),
+                        'denied_count': sum(s == 'denied' for s in response['symptom_states'].values()),
+                        'uncertain_count': sum(s == 'uncertain' for s in response['symptom_states'].values()),
+                        'unmentioned_count': 375 - len(response['symptom_states']),
+                        'pending_unanswered_count': sum(i['state'] is None for i in (batch or {}).get('items', [])),
+                        'question_round': 1,
+                        'selector_reason': 'llm_context_clarification',
+                        'user_requested_preview': result.reason == 'user_requested_preview',
+                        'policy_review_status': 'provisional_pending_human_review'
+                    }
+                    if not session.stopped:
+                        response['available_actions'] = ['more', 'add', 'preview']
             if hasattr(self.engine, 'health_detector'):
                 response['state_summary']['health_intent'] = self.engine.health_detector.detect(message)
             def offline_confirmation():
                 provider = self.engine.provider
-                if not hasattr(provider, 'synonyms') or not response['symptom_states']:
+                synonyms = getattr(provider, 'synonyms', getattr(self.engine, 'synonyms', None))
+                if not synonyms or not response['symptom_states']:
                     return ''
                 names = {'present': 'hiện diện', 'denied': 'phủ định', 'uncertain': 'chưa chắc'}
                 items = list(response['symptom_states'].items())
-                summary = ', '.join((provider.synonyms[f]['display_vi'] or f) + ' (' + names[s] + ')' for f, s in items[:12])
+                summary = ', '.join((synonyms.get(f, {}).get('display_vi', f) or f) + ' (' + names[s] + ')' for f, s in items[:12])
                 return 'Đã ghi nhận: ' + summary + ('; còn các mục khác' if len(items) > 12 else '') + '. '
             response['message'] = offline_confirmation() + response['message']
             if result.status == "provider_error":
@@ -245,6 +262,29 @@ class ChatRuntime:
                     entries = response['predictions']['presentation']['top3']
                     self.engine.log_debug(result, scores=[item['score_percent'] for item in response['predictions']['top3']],
                         translation_stats={s: sum(e['translation_status'] == s for e in entries) for s in ('missing','needs_review','draft')})
+
+                # Check prediction confidence: if Top 1 score < 60.0%, automatically ask for more symptoms
+                top3_items = response["predictions"].get("top3", [])
+                top1_score = 0.0
+                if top3_items:
+                    top1 = top3_items[0]
+                    if hard:
+                        votes = top1.get("votes", 0)
+                        top1_score = (votes / 3.0) * 100.0
+                    else:
+                        top1_score = float(top1.get("score_percent", 0.0))
+
+                session = self.engine.store.get(result.session_id)
+                if top1_score < 60.0 and getattr(session, 'batch_count', 0) < 4:
+                    batch = None
+                    if hasattr(self.engine, 'generate_clarification_batch'):
+                        batch = self.engine.generate_clarification_batch(session, known_states=response['symptom_states'], count=3)
+                    if batch:
+                        response['pending_questions'] = batch
+                        response['available_actions'] = ['more', 'add', 'preview']
+                        response['message'] = (offline_confirmation() +
+                            f"Điểm tự tin cao nhất của mô hình hiện tại đạt {top1_score:.1f}% (dưới 60%, chưa thực sự khả quan do dữ liệu triệu chứng còn hạn chế). "
+                            "Hệ thống đề xuất bạn xác nhận thêm một số triệu chứng phân biệt dưới đây để tăng độ chính xác của dự đoán (bạn vẫn có thể tham khảo kết quả sơ bộ bên dưới):")
             except Exception:
                 response.update(status="model_error", reason="prediction_unavailable", predictions=None,
                                 message="Mô hình chưa trả được kết quả hợp lệ; không có Top3 cho lượt này.")

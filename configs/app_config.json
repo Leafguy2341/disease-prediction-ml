@@ -1,0 +1,16 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8000
+  },
+  "chat": {
+    "mode": "llm",
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "live_enabled": true,
+    "api_key": "sk-00eab046c62fd5b2-c0lju9d1xyshh6a8-e9495779"
+  },
+  "ml_model": {
+    "model_id": "lr_tuned_c2"
+  }
+}

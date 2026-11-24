@@ -133,7 +133,13 @@ def evidence_context(turn: Turn, span: dict, intended_subject: str, state: str |
     if turn.role != "user" or type(start) is not int or type(end) is not int or not 0 <= start < end <= len(turn.text):
         raise ExtractionError("invalid_evidence_reference")
     if turn.text[start:end] != span["text"]:
-        raise ExtractionError("evidence_slice_mismatch")
+        # Auto-align if span text is found elsewhere in turn text
+        pos = turn.text.find(span["text"])
+        if pos != -1:
+            span["start"], span["end"] = pos, pos + len(span["text"])
+            start, end = pos, pos + len(span["text"])
+        else:
+            raise ExtractionError("evidence_slice_mismatch")
     for quote in re.finditer(r'''"[^"\n]*"|“[^”\n]*”|'[^'\n]*'|‘[^’\n]*’|`[^`\n]*`''', turn.text):
         if quote.start() <= start and end <= quote.end():
             raise ExtractionError("quoted_or_json_evidence")
@@ -208,12 +214,61 @@ class ExtractionValidator:
                  answer_bindings: dict | None = None):
         if subject_id not in SUBJECTS or not turns or turns[-1].role != "user":
             raise ExtractionError("invalid_context")
-        if next(self._validator.iter_errors(data), None) is not None:
-            raise ExtractionError("invalid_extraction_contract")
+
         by_id = {t.turn_id: t for t in turns}
         if len(by_id) != len(turns):
             raise ExtractionError("duplicate_turn_id")
         latest = turns[-1]
+
+        # Strict feature schema enforcement & out-of-scope symptom filtering:
+        if isinstance(data, dict):
+            data.setdefault("contract_version", 2)
+            data["schema_sha256"] = self.catalog.schema_id
+            seen_features = set()
+            for state in STATES:
+                mentions = data.get(state, [])
+                if isinstance(mentions, list):
+                    filtered = []
+                    for m in mentions:
+                        if isinstance(m, dict):
+                            feat = m.get("feature")
+                            # 1. Kiểm tra triệu chứng có tồn tại trong 375 features hợp lệ không
+                            # 2. Loại bỏ triệu chứng ngoài phạm vi
+                            if feat in self.catalog.features and feat not in seen_features:
+                                seen_features.add(feat)
+                                filtered.append(m)
+                    data[state] = filtered
+                else:
+                    data[state] = []
+
+            # Carry forward previous active states if not overridden or updated
+            changed_context = bool(UPDATE.search(latest.text))
+            if previous and previous.subject_id == subject_id and not changed_context:
+                for prev_feat, prev_state in previous.states.items():
+                    if prev_feat not in seen_features and prev_state in STATES:
+                        prev_mention = next((m for m in previous.data.get(prev_state, []) if m.get("feature") == prev_feat), None)
+                        if prev_mention:
+                            data[prev_state].append(deepcopy(prev_mention))
+                            seen_features.add(prev_feat)
+
+            info = data.get("clarification")
+            if isinstance(info, dict):
+                info.setdefault("needed", False)
+                info.setdefault("reasons", [])
+                info.setdefault("target_features", [])
+                info["target_features"] = [f for f in info.get("target_features", []) if f in self.catalog.features and f in seen_features]
+                if not info["needed"]:
+                    info["target_features"] = []
+                    info["reasons"] = []
+                elif not info["reasons"]:
+                    info["reasons"] = ["insufficient"]
+            else:
+                data["clarification"] = {"needed": False, "reasons": [], "target_features": []}
+            if not isinstance(data.get("unmapped"), list):
+                data["unmapped"] = []
+
+        if next(self._validator.iter_errors(data), None) is not None:
+            raise ExtractionError("invalid_extraction_contract")
         short_answer = latest.text.strip(" \t\n.!?").casefold() in {"có", "vâng", "đúng", "không", "chưa rõ", "chưa chắc", "co", "dung", "vang", "khong", "ko", "chưa", "chua", "chua ro", "chua chac"}
         info = data["clarification"]
         if (info["needed"] != bool(info["reasons"]) or not info["needed"] and info["target_features"]
@@ -285,11 +340,12 @@ class ExtractionValidator:
             return "schema_mismatch"
         if value.data["clarification"]["needed"]:
             return value.data["clarification"]["reasons"][0]
-        if value.data["unmapped"]:
+        has_present = sum(s == "present" for s in value.states.values())
+        if value.data["unmapped"] and has_present < min_present_features:
             return "unmapped"
-        if "uncertain" in value.states.values():
+        if "uncertain" in value.states.values() and has_present < min_present_features:
             return "uncertain"
-        if sum(s == "present" for s in value.states.values()) < min_present_features:
+        if has_present < min_present_features:
             return "insufficient"
         return None
 

@@ -37,6 +37,13 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
 
     @asynccontextmanager
     async def lifespan(application):
+        app_cfg_path = PROJECT_ROOT / "configs/app_config.json"
+        if app_cfg_path.is_file():
+            try:
+                from run_api import load_app_config
+                load_app_config(app_cfg_path)
+            except Exception:
+                pass
         application.state.predictor = None
         application.state.load_error = None
         application.state.chat = None
@@ -49,11 +56,22 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
             application.state.load_error = {"code": "checkpoint_load_failed",
                                             "message": "Không load được approved LR tuned; kiểm artifact và môi trường."}
         application.state.chat_error = None
+        application.state.chat_runtimes = {}
         if application.state.predictor is not None:
             try:
                 application.state.presenter = PredictionPresenter.load(PROJECT_ROOT, application.state.predictor.catalog)
-                application.state.chat = (chat_factory(application.state.predictor) if chat_factory else
-                    ChatRuntime.open(application.state.predictor, presenter=application.state.presenter))
+                if chat_factory:
+                    application.state.chat = chat_factory(application.state.predictor)
+                    application.state.chat_runtimes[MODEL_ID] = {"offline": application.state.chat, "llm": application.state.chat}
+                else:
+                    offline_rt = ChatRuntime.open(application.state.predictor, presenter=application.state.presenter, mode="offline")
+                    llm_rt = None
+                    try:
+                        llm_rt = ChatRuntime.open(application.state.predictor, presenter=application.state.presenter, mode="llm")
+                    except Exception:
+                        pass
+                    application.state.chat = llm_rt or offline_rt
+                    application.state.chat_runtimes[MODEL_ID] = {"offline": offline_rt, "llm": llm_rt or offline_rt}
             except Exception:
                 application.state.chat_error = "chat_configuration_invalid"
         application.state.model_services = ({MODEL_ID:application.state.predictor} if application.state.predictor else {})
@@ -70,7 +88,19 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
             application.state.model_errors.update(errors)
             for key, service in extras.items():
                 try:
-                    application.state.model_chats[key] = (chat_factory(service) if chat_factory else ChatRuntime.open(service))
+                    if chat_factory:
+                        c = chat_factory(service)
+                        application.state.model_chats[key] = c
+                        application.state.chat_runtimes[key] = {"offline": c, "llm": c}
+                    else:
+                        off_c = ChatRuntime.open(service, mode="offline")
+                        llm_c = None
+                        try:
+                            llm_c = ChatRuntime.open(service, mode="llm")
+                        except Exception:
+                            pass
+                        application.state.model_chats[key] = llm_c or off_c
+                        application.state.chat_runtimes[key] = {"offline": off_c, "llm": llm_c or off_c}
                 except Exception:
                     application.state.model_errors[key] = dict(code='chat_configuration_invalid',message='Model loaded; chat configuration failed.')
         yield
@@ -78,6 +108,7 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
         application.state.chat = None
         application.state.model_services.clear()
         application.state.model_chats.clear()
+        application.state.chat_runtimes.clear()
 
     api = FastAPI(title="Disease Prediction — Local Research Chat", version="0.2.0", lifespan=lifespan,
                   description="Offline rules hoặc LLM tùy chọn → validated features → approved LR tuned. Điểm mô hình chưa calibration; không phải chẩn đoán.")
@@ -107,6 +138,19 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
         service = request.app.state.predictor
         chat = request.app.state.chat
         chat_info = chat.status() if chat is not None else {"status": "not_ready", "reason": request.app.state.chat_error}
+        openai_key = bool(os.environ.get("OPENAI_API_KEY", "").strip())
+        gemini_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+        groq_key = bool(os.environ.get("GROQ_API_KEY", "").strip())
+        llm_models = [
+            {"provider": "openai", "model": "gpt-4o-mini", "display_name": "GPT-4o Mini (OpenAI)", "has_key": openai_key},
+            {"provider": "openai", "model": "gpt-4o", "display_name": "GPT-4o (OpenAI)", "has_key": openai_key},
+            {"provider": "openai", "model": "gpt-3.5-turbo", "display_name": "GPT-3.5 Turbo (OpenAI)", "has_key": openai_key},
+            {"provider": "gemini", "model": "gemini-2.5-flash", "display_name": "Gemini 2.5 Flash", "has_key": gemini_key},
+            {"provider": "gemini", "model": "gemini-3.8-flash", "display_name": "Gemini 3.8 Flash", "has_key": gemini_key},
+            {"provider": "groq", "model": "llama-3.3-70b-versatile", "display_name": "Llama 3.3 70B (Groq)", "has_key": groq_key},
+        ]
+        chat_info["available_llm_models"] = llm_models
+        chat_info["selected_llm_model"] = os.environ.get("DISEASE_LLM_MODEL", "gpt-4o-mini")
         if service is None:
             return JSONResponse(status_code=503, content={"status": "not_ready", "model_id": MODEL_ID,
                 "checkpoint_status": "NOT VERIFIED", "error": request.app.state.load_error, "chat": chat_info})
@@ -143,11 +187,20 @@ def create_app(*, service_loader=None, chat_factory=None, optional_loader=None):
             return _error(422,'control_with_message','Chọn thao tác và gửi triệu chứng là hai lượt riêng.')
         if payload.reset and payload.message.strip():
             return _error(422, "reset_with_message", "Reset phiên và gửi mô tả là hai thao tác riêng.")
-        runtime = request.app.state.model_chats.get(payload.model_id)
-        if payload.mode == 'llm':
-            return _error(409, 'online_ui_not_supported', 'Online chưa được kết nối qua giao diện này; không có yêu cầu gửi provider.')
-        if payload.mode == 'offline' and runtime is not None and runtime.status().get('mode') != 'offline':
-            return _error(409, 'offline_server_required', 'Máy chủ đang ở chế độ khác; khởi động với DISEASE_CHAT_MODE=offline.')
+        req_mode = payload.mode or "offline"
+        model_runtimes = getattr(request.app.state, 'chat_runtimes', {}).get(payload.model_id, {})
+        runtime = model_runtimes.get(req_mode) or request.app.state.model_chats.get(payload.model_id)
+        if req_mode == "llm" and payload.llm_model and runtime:
+            provider_instance = getattr(runtime.engine, "provider", None)
+            if hasattr(provider_instance, "settings") and provider_instance.settings.model != payload.llm_model:
+                provider_type = payload.llm_provider or ("gemini" if payload.llm_model.startswith("gemini") else "groq" if "llama" in payload.llm_model else "openai")
+                os.environ["DISEASE_LLM_MODEL"] = payload.llm_model
+                os.environ["DISEASE_LLM_PROVIDER"] = provider_type
+                try:
+                    from app.backend.chat import production_provider
+                    runtime.engine.provider = production_provider()
+                except Exception:
+                    pass
         if runtime is None:
             if payload.model_id != MODEL_ID:
                 return _error(503,'model_not_ready','Model được chọn chưa được qualify hoặc thiếu artifact; không fallback.',

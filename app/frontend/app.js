@@ -40,7 +40,7 @@
     const submit=document.createElement('button'); submit.type='submit'; submit.className='batch-send'; submit.textContent='Ghi nhận câu trả lời';
     group.append(note,submit); bubble.append(group);
     group.addEventListener('submit',event=>{
-      event.preventDefault(); if(pending || batch.batch_id!==activeBatchId || mode.value!=='offline') return;
+      event.preventDefault(); if(pending || batch.batch_id!==activeBatchId) return;
       const names={present:'có',denied:'không',uncertain:'không rõ'};
       const answered=selectors.filter(({item,select})=>!select.disabled && select.value && select.value!==item.state);
       if(!answered.length){note.textContent='Hãy chọn ít nhất một câu trả lời, hoặc mô tả thêm bằng ô nhập bên dưới.';return;}
@@ -59,7 +59,7 @@
       if(!labels[action]) continue;
       const button=document.createElement('button');button.type='button';button.textContent=labels[action];
       button.addEventListener('click',()=>{
-        if(pending || mode.value!=='offline') return;
+        if(pending) return;
         if(action==='add'){input.focus();input.placeholder='Mô tả thêm hoặc nói rõ điều bạn muốn sửa…';return;}
         append('user',labels[action]);requestChat('',false,null,action);
       });box.append(button);
@@ -150,9 +150,60 @@
     try {
       const response = await fetch("/health", {cache: "no-store"});
       const body = await response.json();
-      const ready = response.ok && body.chat && (body.chat.mode === "offline" || (body.chat.live_enabled && body.chat.key_configured));
+      const chat = body.chat || {};
+      const isLlm = chat.mode !== "offline" && chat.provider;
+      const ready = response.ok && (chat.mode === "offline" || (chat.live_enabled && chat.key_configured));
+      
+      const llmBox = document.querySelector("#active-llm-info");
+      const llmModel = document.querySelector("#llm-model-name");
+      const llmBadge = document.querySelector("#llm-live-badge");
+      const llmSec = document.querySelector("#llm-select-section");
+      const llmSelect = document.querySelector("#llm-model-select");
+      const llmHelp = document.querySelector("#llm-model-help");
+
+      if (llmSec) {
+        llmSec.style.display = mode.value === 'llm' ? 'block' : 'none';
+      }
+      if (llmSelect && Array.isArray(chat.available_llm_models)) {
+        const cur = llmSelect.value || chat.selected_llm_model;
+        llmSelect.replaceChildren();
+        for (const item of chat.available_llm_models) {
+          const opt = document.createElement("option");
+          opt.value = item.model;
+          opt.textContent = `${item.display_name} ${item.has_key ? '✓ Sẵn sàng' : '✗ Chưa có key'}`;
+          opt.disabled = !item.has_key;
+          llmSelect.append(opt);
+        }
+        if (cur && Array.from(llmSelect.options).some(o => o.value === cur && !o.disabled)) {
+          llmSelect.value = cur;
+        }
+      }
+      if (llmHelp) {
+        llmHelp.textContent = chat.key_configured ? "API key đã cấu hình trên server." : "Chưa có API key trên server.";
+      }
+
+      if (llmBox && llmModel) {
+        if (isLlm || chat.model) {
+          llmBox.style.display = "block";
+          llmModel.textContent = `${chat.provider || 'llm'}: ${llmSelect?.value || chat.model || 'default'}`;
+          if (llmBadge) {
+            llmBadge.textContent = chat.live_enabled ? (chat.key_configured ? "LIVE" : "NO KEY") : "OFFLINE";
+            llmBadge.style.background = chat.live_enabled && chat.key_configured ? "#0d9488" : "#64748b";
+          }
+        } else {
+          llmBox.style.display = "none";
+        }
+      }
+
       readiness.className = ready ? "readiness ready" : "readiness blocked";
-      readiness.textContent = mode.value==='llm' ? 'Online UI chưa hỗ trợ kết nối · LIVE NOT VERIFIED. Chọn Offline để trò chuyện.' : ready && body.chat.mode === "offline" ? body.chat.message : ready ? "Provider được cấu hình trên server; LIVE NOT VERIFIED trong phiên này." : response.ok ? "Chức năng hiểu ngôn ngữ chưa sẵn sàng. Hiện chưa thể tạo gợi ý." : "Mô hình chưa sẵn sàng trên máy chủ. Hiện chưa thể tạo gợi ý.";
+      if (mode.value === 'llm') {
+        readiness.textContent = chat.live_enabled && chat.key_configured
+          ? `Online LLM [${chat.provider || ''}: ${llmSelect?.value || chat.model || ''}] sẵn sàng kết nối.`
+          : 'Online LLM chưa cấu hình API key trên server. Bạn vẫn có thể nhập hoặc chuyển sang Offline.';
+      } else {
+        readiness.textContent = ready && chat.mode === "offline" ? (chat.message || "Chế độ offline sẵn sàng.") : ready ? "Provider sẵn sàng." : response.ok ? "Chức năng hiểu ngôn ngữ chưa sẵn sàng." : "Mô hình chưa sẵn sàng trên máy chủ.";
+      }
+
       const registry=await (await fetch('/api/v1/models',{cache:'no-store'})).json();
       const selected=model.value;
       if(Array.isArray(registry.models)){
@@ -162,12 +213,15 @@
           option.textContent=item.display_name+(item.available?'':' — BLOCKED: '+(item.reason?.code || 'not_verified'));
           option.disabled=!item.available;model.append(option);
         }
-        model.value=selected;
+        if (selected && Array.from(model.options).some(o => o.value === selected && !o.disabled)) {
+          model.value=selected;
+        }
       }
       const entry=registry.models?.find(e=>e.model_id===model.value);
       model.disabled=!registry.models?.some(e=>e.available);
       document.querySelector('#model-help').textContent=entry?.available ? `Đang chọn: ${entry.display_name}. Đổi model sẽ bắt đầu phiên mới.` : 'Model được chọn chưa sẵn sàng: '+(entry?.reason?.message || 'chưa xác minh')+' Không có model thay thế ngầm.';
-      send.disabled=!entry?.available || mode.value!=='offline';
+      send.disabled=!entry?.available;
+      input.disabled=false;
     } catch (_) {
       readiness.className = "readiness blocked";
       readiness.textContent = "Chưa kết nối được máy chủ. Hãy kiểm tra ứng dụng localhost.";
@@ -175,9 +229,11 @@
   }
 
   async function requestChat(message, reset = false, batchId = null, action='message') {
-    if(mode.value!=='offline') return;
     const current = ++sequence;
     const requestedModel=model.value;
+    const requestedMode=mode.value;
+    const llmSelect = document.querySelector("#llm-model-select");
+    const requestedLlmModel = requestedMode === 'llm' && llmSelect ? llmSelect.value : undefined;
     const previousSessionId = sessionId;
     if (pending) pending.abort();
     pending = new AbortController();
@@ -187,7 +243,7 @@
     if(!reset) document.querySelectorAll('.result-box').forEach(e=>{e.classList.add('historical-result');e.setAttribute('aria-label','Kết quả của lượt trước');});
     try {
       const response = await fetch("/api/v1/chat", {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({message, session_id: previousSessionId, reset, mode:'offline', model_id:requestedModel, batch_id:batchId,action}), signal: pending.signal});
+        body: JSON.stringify({message, session_id: previousSessionId, reset, mode:requestedMode, model_id:requestedModel, batch_id:batchId, action, llm_model:requestedLlmModel}), signal: pending.signal});
       const body = await response.json();
       if (current !== sequence) return;
       if (body.error) {
@@ -207,7 +263,7 @@
     } catch (error) {
       if (error.name !== "AbortError" && current === sequence) append("assistant", "Kết nối bị gián đoạn. Chưa có kết quả cho lượt này; hãy thử lại.", "error");
     } finally {
-      if (current === sequence) { pending = null; send.disabled = mode.value!=='offline'; input.focus(); }
+      if (current === sequence) { pending = null; send.disabled = false; input.disabled = false; input.focus(); }
     }
   }
 
@@ -223,11 +279,20 @@
   restart.addEventListener("click", () => { input.value = ""; requestChat("", true); });
   mode.addEventListener('change',()=>{
     if(pending) pending.abort(); ++sequence; pending=null; retireQuestions();
-    send.disabled=mode.value!=='offline'; input.disabled=mode.value!=='offline';
-    document.querySelector('#mode-help').textContent=mode.value==='offline' ? 'Không cần API key. Không gửi nội dung ra dịch vụ bên ngoài.' : 'Chỉ xem cài đặt. Chưa có luồng lưu key/kết nối qua UI; không gửi hội thoại online.';
+    send.disabled=false; input.disabled=false;
+    const llmSec = document.querySelector("#llm-select-section");
+    if (llmSec) llmSec.style.display = mode.value === 'llm' ? 'block' : 'none';
+    document.querySelector('#mode-help').textContent=mode.value==='offline' ? 'Không cần API key. Quy tắc nội bộ tiếng Việt.' : 'Sử dụng mô hình LLM từ cấu hình server.';
     checkHealth();
-    if(mode.value==='offline') requestChat('',true);
+    requestChat('',true);
   });
+  const llmSelectElem = document.querySelector('#llm-model-select');
+  if (llmSelectElem) {
+    llmSelectElem.addEventListener('change', () => {
+      document.querySelector('#llm-model-name').textContent = `llm: ${llmSelectElem.value}`;
+      requestChat('', true);
+    });
+  }
   model.addEventListener('change',()=>{
     document.querySelector('#model-help').textContent='Đang chọn: '+model.selectedOptions[0].textContent+'. Đang tạo phiên mới.';
     requestChat('',true);

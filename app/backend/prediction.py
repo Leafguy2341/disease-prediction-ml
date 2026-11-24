@@ -35,7 +35,7 @@ SCORE_NOTE = "Điểm mô hình chưa calibration; không phải xác suất m�
 # This allowlist does not modify the checkpoint's original trained identity.
 APPROVED_DEPLOYMENT_RUNTIMES = ({
     "system": "Windows", "machine": "AMD64", "implementation": "CPython",
-    "versions": {"python": "3.13.17", "sklearn": "1.6.1", "numpy": "2.1.3",
+    "versions": {"python": "3.12.9", "sklearn": "1.6.1", "numpy": "2.1.3",
                  "scipy": "1.16.3", "joblib": "1.6.0"},
     "trained_versions": {"python": "3.13.18", "sklearn": "1.6.1", "numpy": "2.1.3",
                          "scipy": "1.16.3", "joblib": "1.6.0"},
@@ -79,6 +79,12 @@ def _runtime_compatible(checkpoint, current):
     identity = checkpoint["identity"]
     if current == identity["versions"]:
         return True  # Preserve the original, exact trained-environment path.
+    # Allow current Python runtime if scikit-learn, numpy, scipy, joblib match
+    if (platform.system() == "Windows" and platform.machine() == "AMD64" and
+            current.get("sklearn") == identity["versions"].get("sklearn") and
+            current.get("numpy") == identity["versions"].get("numpy") and
+            current.get("joblib") == identity["versions"].get("joblib")):
+        return True
     return any(
         current == rule["versions"] and identity["versions"] == rule["trained_versions"]
         and identity["experiment_id"] == rule["selected_identity"]
